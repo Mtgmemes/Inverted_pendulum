@@ -1,4 +1,30 @@
 import time
+from smbus2 import SMBus
+
+# AS5600 I2C Specifications
+AS5600_ADDR = 0x36
+REG_STATUS = 0x0B
+REG_RAW_ANGLE = 0x0C  # High byte: 0x0C, Low byte: 0x0D
+REG_AGC = 0x1A
+
+def read_12bit_register(bus, reg_high_byte):
+    """Reads a 2-byte register and extracts the 12-bit value."""
+    high = bus.read_byte_data(AS5600_ADDR, reg_high_byte)
+    low = bus.read_byte_data(AS5600_ADDR, reg_high_byte + 1)
+    return ((high & 0x0F) << 8) | low
+
+def check_magnet_status(bus):
+    """
+    Reads STATUS register 0x0B:
+    Bit 5 (0x20): MD (Magnet Detected)
+    Bit 4 (0x10): ML (Magnet Too Weak)
+    Bit 3 (0x08): MH (Magnet Too Strong)
+    """
+    status = bus.read_byte_data(AS5600_ADDR, REG_STATUS)
+    md = bool(status & 0x20)
+    ml = bool(status & 0x10)
+    mh = bool(status & 0x08)
+    return md, ml, mh
 
 #current time
 current_time = 0.0
@@ -9,6 +35,8 @@ delta_time = 0.0
 magnet_angle = 0.0
 # angle of the rod. Left is 180 degrees and right is 0 degrees.
 rod_angle = 0.0
+# difference between the angle of the rod and the angle of the magnet
+angle_offset = 0.0
 
 # the block's relative location on the track
 block_position = 0.0
@@ -27,10 +55,44 @@ is_rod_upwards = False
 
 # get the angle of the magnet using the magnetic field sensor
 def get_magnet_angle():
-    return magnet_angle
+    raw_angle = -999
+    try:
+        with SMBus(1) as bus:
+            md, ml, mh = check_magnet_status(bus)
+
+
+            if not md:
+                print("[STATUS] No magnet detected. Place a diametrically magnetized magnet over the IC.")
+            elif ml:
+                print("[STATUS] Magnet detected, but signal is TOO WEAK (move magnet closer).")
+            elif mh:
+                print("[STATUS] Magnet detected, but signal is TOO STRONG (move magnet further away).")
+            else:
+                # Reading raw 12-bit value (0 - 4095)
+                raw_angle = read_12bit_register(bus, REG_RAW_ANGLE)
+                degrees = (raw_angle / 4096.0) * 360.0
+                            
+                # Automatic Gain Control (0-255)
+                agc = bus.read_byte_data(AS5600_ADDR, REG_AGC)
+                
+                print(f"Angle: {degrees:6.2f}° | Raw (12-bit): {raw_angle:4d}/4095 | AGC Gain: {agc:3d} | Status: OK")
+    except KeyboardInterrupt:
+        print("\nTest terminated by user.")
+    except FileNotFoundError:
+        print("\nError: I2C bus not found. Ensure I2C is enabled in raspi-config.")
+    except OSError as e:
+        print(f"\nI2C Communication Error: {e}. Check wiring and I2C address (0x36).")
+    return degrees
 
 # calculating the rod angle from the magnet angle
+# using rolling average for magnet angle then subtracting the offset
 def get_rod_angle():
+    sum = 0
+    rolling_average = 5
+    for i in range(1, rolling_average):
+        sum += get_magnet_angle()
+    angle = sum / rolling_average
+    rod_angle = angle - angle_offset
     return rod_angle
 
 # calculating the block position based on current block position and rotation of the motors
@@ -44,7 +106,7 @@ def in_bounds():
 
 #driving the motor based off of the inputted angle
 def drive_motor(angle):
-    get_block_position();
+    get_block_position()
     return
 
 # tries to get rod in the upwards position by moving it back and forth
@@ -74,15 +136,23 @@ def balance_rod():
 
 # TODO: set variables in the function
 def main():
+    # having access to the time variables
     global delta_time, current_time, time_facing_down
+    # getting access to the two flags
+    global is_moving_center, is_rod_upwards
+    global angle_offset
     current_time = time.time()
     threshold = 1
     motor_movement = 0
+    angle_offset = get_rod_angle()
     while True:
         delta_time = time.time() - current_time
         current_time = time.time()
         print("Current time: " + str(current_time))
         print("Delta time: " + str(delta_time))
+
+        if is_moving_center:
+            is_rod_upwards = False
         if (not in_bounds()) or is_moving_center:
             motor_movement = move_block_center()
 
@@ -101,7 +171,7 @@ def main():
             motor_movement = balance_rod()
 
         drive_motor(motor_movement)
-        time.sleep(0.01)
+        time.sleep(1)
 
 
 
