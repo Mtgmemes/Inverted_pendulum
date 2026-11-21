@@ -55,7 +55,7 @@ is_rod_upwards = False
 
 # get the angle of the magnet using the magnetic field sensor
 def get_magnet_angle():
-    raw_angle = -999
+    degrees = -999
     try:
         with SMBus(1) as bus:
             md, ml, mh = check_magnet_status(bus)
@@ -75,7 +75,7 @@ def get_magnet_angle():
                 # Automatic Gain Control (0-255)
                 agc = bus.read_byte_data(AS5600_ADDR, REG_AGC)
                 
-                print(f"Angle: {degrees:6.2f}° | Raw (12-bit): {raw_angle:4d}/4095 | AGC Gain: {agc:3d} | Status: OK")
+                print(f"Angle: {degrees:6.2f} | Raw (12-bit): {raw_angle:4d}/4095 | AGC Gain: {agc:3d} | Status: OK")
     except KeyboardInterrupt:
         print("\nTest terminated by user.")
     except FileNotFoundError:
@@ -93,6 +93,7 @@ def get_rod_angle():
         sum += get_magnet_angle()
     angle = sum / rolling_average
     rod_angle = angle - angle_offset
+    print(f"Rod angle: {rod_angle:3.2f}")
     return rod_angle
 
 # calculating the block position based on current block position and rotation of the motors
@@ -135,16 +136,16 @@ def balance_rod():
 
 
 # TODO: set variables in the function
-def main():
+try:
     # having access to the time variables
-    global delta_time, current_time, time_facing_down
+#    global delta_time, current_time, time_facing_down
     # getting access to the two flags
-    global is_moving_center, is_rod_upwards
-    global angle_offset
+#    global is_moving_center, is_rod_upwards
+#    global angle_offset
     current_time = time.time()
     threshold = 1
     motor_movement = 0
-    angle_offset = get_rod_angle()
+#    angle_offset = get_rod_angle()
     while True:
         delta_time = time.time() - current_time
         current_time = time.time()
@@ -172,8 +173,5 @@ def main():
 
         drive_motor(motor_movement)
         time.sleep(1)
-
-
-
-if __name__ == "__main__":
-    main()
+except KeyboardInterrupt:
+    print("\nProgram stopped by user.")
