@@ -89,7 +89,7 @@ def get_magnet_angle():
 def get_rod_angle():
     sum = 0
     rolling_average = 5
-    for i in range(1, rolling_average):
+    for i in range(0, rolling_average):
         sum += get_magnet_angle()
     angle = sum / rolling_average
     rod_angle = angle - angle_offset
@@ -116,9 +116,18 @@ def get_rod_upwards():
     # if rod reaches peak, then this function is no longer needed
     if 88 < rod_angle < 92:
         is_rod_upwards = False
+        return 0
     else:
         is_rod_upwards = True
-    return 0
+    angle1 = get_rod_angle()
+    angle2 = get_rod_angle()
+
+    if angle1 > angle2:
+        return 0
+        #rod is moving left, so drive block left
+    else:
+        return 0
+        #rod is moving right, so drive block right
 
 # moves the block center if the block is out of bounds
 def move_block_center():
@@ -126,26 +135,36 @@ def move_block_center():
     center = (left_bound + right_bound)/2
     if center - 2 < block_position < center + 2:
         is_moving_center = False
+        return 0
     else:
         is_moving_center = True
-    return 0
+
+    if block_position < center:
+        return 0
+        #drive block right
+    if block_position > center:
+        return 0
+        #drive block left
 
 # function for general balancing of the rod
 def balance_rod():
+    if 35 < rod_angle < 90:
+        return 0
+        #drive block left
+    if 90 < rod_angle < 145:
+        return 0
+        #drive block right
     return 0
 
 
 # TODO: set variables in the function
 try:
-    # having access to the time variables
-#    global delta_time, current_time, time_facing_down
-    # getting access to the two flags
-#    global is_moving_center, is_rod_upwards
-#    global angle_offset
     current_time = time.time()
     threshold = 1
     motor_movement = 0
-#    angle_offset = get_rod_angle()
+    angle_offset = get_rod_angle()
+    if angle_offset < 0:
+        angle_offset = 0
     while True:
         delta_time = time.time() - current_time
         current_time = time.time()
@@ -160,13 +179,13 @@ try:
         get_magnet_angle()
         get_rod_angle()
 
-        if 180 < rod_angle < 270:
-            time_facing_down += delta_time
-        else:
-            time_facing_down = 0
+        # if 90 < rod_angle < 270:
+        #     time_facing_down += delta_time
+        # else:
+        #     time_facing_down = 0
 
-        if time_facing_down > threshold or is_rod_upwards:
-            motor_movement = get_rod_upwards()
+        # if time_facing_down > threshold or is_rod_upwards:
+        #     motor_movement = get_rod_upwards()
 
         if 0 < rod_angle < 180 and not is_rod_upwards and not is_moving_center:
             motor_movement = balance_rod()
