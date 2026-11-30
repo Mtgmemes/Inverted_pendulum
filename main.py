@@ -1,196 +1,186 @@
+import math
 import time
+
+
+import glob
+import os
+import time
+import lgpio
+
 from smbus2 import SMBus
 
-# AS5600 I2C Specifications
-AS5600_ADDR = 0x36
-REG_STATUS = 0x0B
-REG_RAW_ANGLE = 0x0C  # High byte: 0x0C, Low byte: 0x0D
-REG_AGC = 0x1A
+# --- Control & Hardware Constants ---
+DT = 0.5  # Target loop period: 4 ms (250 Hz)
+STEPS_PER_METER = 8000.0  # Update to match your pulley circumference & microstepping
+MAX_VEL_MPS = 1  # Maximum safe cart velocity (m/s)
+FALL_LIMIT_RAD = 0.6  # ~35 degrees safety cutoff
 
-def read_12bit_register(bus, reg_high_byte):
-    """Reads a 2-byte register and extracts the 12-bit value."""
-    high = bus.read_byte_data(AS5600_ADDR, reg_high_byte)
-    low = bus.read_byte_data(AS5600_ADDR, reg_high_byte + 1)
-    return ((high & 0x0F) << 8) | low
+# Feedback gains (tune k1 & k2 first, then gradually add k3 & k4)
+k1 = 25.0  # Pendulum angle gain (theta)
+k2 = 3.6  # Pendulum angular velocity gain (theta_dot)
+k3 = 0.0  # Cart position gain (x)
+k4 = 0.0  # Cart velocity gain (x_dot)
 
-def check_magnet_status(bus):
-    """
-    Reads STATUS register 0x0B:
-    Bit 5 (0x20): MD (Magnet Detected)
-    Bit 4 (0x10): ML (Magnet Too Weak)
-    Bit 3 (0x08): MH (Magnet Too Strong)
-    """
-    status = bus.read_byte_data(AS5600_ADDR, REG_STATUS)
-    md = bool(status & 0x20)
-    ml = bool(status & 0x10)
-    mh = bool(status & 0x08)
-    return md, ml, mh
-
-#current time
-current_time = 0.0
-#difference in time from last time main loop was run
-delta_time = 0.0
-
-# angle of the magnet on the end of the axel
-magnet_angle = 0.0
-# angle of the rod. Left is 180 degrees and right is 0 degrees.
-rod_angle = 0.0
-# difference between the angle of the rod and the angle of the magnet
-angle_offset = 0.0
-
-# the block's relative location on the track
-block_position = 0.0
-
-# the left and right bounds that the block can move on the track
-left_bound = 0.0
-right_bound = 0.0
-
-#how long has the rod angle been between 180 and 360 degrees
-time_facing_down = 0.0
-
-# A flag for if the move_block_center function will be called this loop
-is_moving_center = False
-# A flag for if the get_rod_upwards function will be called this loop
-is_rod_upwards = False
-
-# get the angle of the magnet using the magnetic field sensor
-def get_magnet_angle():
-    degrees = -999
-    try:
-        with SMBus(1) as bus:
-            md, ml, mh = check_magnet_status(bus)
+# Calibration offset recorded when rod is balanced upright (0 to 4095)
+ZERO_OFFSET = 2048
 
 
-            if not md:
-                print("[STATUS] No magnet detected. Place a diametrically magnetized magnet over the IC.")
-            elif ml:
-                print("[STATUS] Magnet detected, but signal is TOO WEAK (move magnet closer).")
-            elif mh:
-                print("[STATUS] Magnet detected, but signal is TOO STRONG (move magnet further away).")
-            else:
-                # Reading raw 12-bit value (0 - 4095)
-                raw_angle = read_12bit_register(bus, REG_RAW_ANGLE)
-                degrees = (raw_angle / 4096.0) * 360.0
-                            
-                # Automatic Gain Control (0-255)
-                agc = bus.read_byte_data(AS5600_ADDR, REG_AGC)
-                
-                print(f"Angle: {degrees:6.2f} | Raw (12-bit): {raw_angle:4d}/4095 | AGC Gain: {agc:3d} | Status: OK")
-    except KeyboardInterrupt:
-        print("\nTest terminated by user.")
-    except FileNotFoundError:
-        print("\nError: I2C bus not found. Ensure I2C is enabled in raspi-config.")
-    except OSError as e:
-        print(f"\nI2C Communication Error: {e}. Check wiring and I2C address (0x36).")
-    return degrees
+# --- Hardware Interface Functions (Adapt to your board: Raspberry Pi / Pico / ESP32) ---
+def read_as5600_radians(bus, zero_offset=ZERO_OFFSET):
+    """Reads 12-bit angle from AS5600 (0x36) and returns signed radians around upright."""
+    # Read RAW_ANGLE registers 0x0C (high byte) and 0x0D (low byte)
+    data = bus.read_i2c_block_data(0x36, 0x0C, 2)
+    raw_angle = ((data[0] & 0x0F) << 8) | data[1]
 
-# calculating the rod angle from the magnet angle
-# using rolling average for magnet angle then subtracting the offset
-def get_rod_angle():
-    sum = 0
-    rolling_average = 5
-    for i in range(0, rolling_average):
-        sum += get_magnet_angle()
-    angle = sum / rolling_average
-    rod_angle = angle - angle_offset
-    print(f"Rod angle: {rod_angle:3.2f}")
-    return rod_angle
+    # Wrap difference into [-2048, +2047] so 0/4095 rollover never causes a jump
+    counts = raw_angle - zero_offset
+    if counts > 2047:
+        counts -= 4096
+    elif counts < -2048:
+        counts += 4096
 
-# calculating the block position based on current block position and rotation of the motors
-def get_block_position():
-    global block_position
-    return block_position
-
-# is the block in the acceptable region
-def in_bounds():
-    return left_bound < block_position < right_bound
-
-#driving the motor based off of the inputted angle
-def drive_motor(angle):
-    get_block_position()
-    return
-
-# tries to get rod in the upwards position by moving it back and forth
-def get_rod_upwards():
-    global is_rod_upwards
-    # if rod reaches peak, then this function is no longer needed
-    if 88 < rod_angle < 92:
-        is_rod_upwards = False
-        return 0
-    else:
-        is_rod_upwards = True
-    angle1 = get_rod_angle()
-    angle2 = get_rod_angle()
-
-    if angle1 > angle2:
-        return 0
-        #rod is moving left, so drive block left
-    else:
-        return 0
-        #rod is moving right, so drive block right
-
-# moves the block center if the block is out of bounds
-def move_block_center():
-    global is_moving_center
-    center = (left_bound + right_bound)/2
-    if center - 2 < block_position < center + 2:
-        is_moving_center = False
-        return 0
-    else:
-        is_moving_center = True
-
-    if block_position < center:
-        return 0
-        #drive block right
-    if block_position > center:
-        return 0
-        #drive block left
-
-# function for general balancing of the rod
-def balance_rod():
-    if 35 < rod_angle < 90:
-        return 0
-        #drive block left
-    if 90 < rod_angle < 145:
-        return 0
-        #drive block right
-    return 0
+    return counts * (2.0 * math.pi / 4096.0)
 
 
-# TODO: set variables in the function
-try:
-    current_time = time.time()
-    threshold = 1
-    motor_movement = 0
-    angle_offset = get_rod_angle()
-    if angle_offset < 0:
-        angle_offset = 0
-    while True:
-        delta_time = time.time() - current_time
-        current_time = time.time()
-        print("Current time: " + str(current_time))
-        print("Delta time: " + str(delta_time))
+# --- Pin & Drivetrain Configuration ---
+# Hardware PWM0 is on GPIO 18, Hardware PWM1 is on GPIO 19
+DIR_1 = 23
 
-        if is_moving_center:
-            is_rod_upwards = False
-        if (not in_bounds()) or is_moving_center:
-            motor_movement = move_block_center()
+STEPS_PER_METER = 6791.0  # Adjust to your pulley circumference & microstepping
+MAX_STEP_FREQ = 5000
 
-        get_magnet_angle()
-        get_rod_angle()
+# Open GPIO chip and claim DIR pins
+chip = lgpio.gpiochip_open(0)
+lgpio.gpio_claim_output(chip, DIR_1)
 
-        # if 90 < rod_angle < 270:
-        #     time_facing_down += delta_time
-        # else:
-        #     time_facing_down = 0
 
-        # if time_facing_down > threshold or is_rod_upwards:
-        #     motor_movement = get_rod_upwards()
+class HardwarePWM:
+    """Controls Linux kernel sysfs hardware PWM with zero CPU jitter."""
 
-        if 0 < rod_angle < 180 and not is_rod_upwards and not is_moving_center:
-            motor_movement = balance_rod()
+    def __init__(self, channel):
+        # Automatically locate pwmchip0 (Pi 3/4/Zero) or pwmchip2 (Pi 5)
+        chips = sorted(glob.glob("/sys/class/pwm/pwmchip*"))
+        if not chips:
+            raise RuntimeError(
+                "No pwmchip found. Check dtoverlay=pwm-2chan in /boot/firmware/config.txt"
+            )
+        self.chip_path = chips[0]
+        self.pwm_path = f"{self.chip_path}/pwm{channel}"
 
-        drive_motor(motor_movement)
-        time.sleep(1)
-except KeyboardInterrupt:
-    print("\nProgram stopped by user.")
+        if not os.path.exists(self.pwm_path):
+            with open(f"{self.chip_path}/export", "w") as f:
+                f.write(str(channel))
+            time.sleep(0.05)  # Wait briefly for udev permissions
+
+        self.enabled = False
+
+    def set_frequency(self, freq_hz):
+        if freq_hz <= 0:
+            if self.enabled:
+                with open(f"{self.pwm_path}/enable", "w") as f:
+                    f.write("0")
+                self.enabled = False
+            return
+
+        period_ns = int(1_000_000_000 // freq_hz)
+        duty_ns = period_ns // 2
+
+        # Reset duty_cycle to 0 before updating period to prevent EINVAL errors
+        with open(f"{self.pwm_path}/duty_cycle", "w") as f:
+            f.write("0")
+        with open(f"{self.pwm_path}/period", "w") as f:
+            f.write(str(period_ns))
+        with open(f"{self.pwm_path}/duty_cycle", "w") as f:
+            f.write(str(duty_ns))
+
+        if not self.enabled:
+            with open(f"{self.pwm_path}/enable", "w") as f:
+                f.write("1")
+            self.enabled = True
+
+
+# Channel 0 = GPIO 18 (STEP_1), Channel 1 = GPIO 19 (STEP_2)
+step_1 = HardwarePWM(0)
+
+
+def set_stepper_velocity(vel_mps):
+    if vel_mps > 0.02:
+        vel_mps = 0.02
+    if vel_mps < -0.02:
+        vel_mps = 0.02
+        
+    """Sets DIR pins and updates hardware PWM step frequency without blocking."""
+    step_freq = abs(vel_mps) * STEPS_PER_METER
+
+    if step_freq < 5.0:
+        step_1.set_frequency(0)
+        return
+
+    freq_hz = min(int(step_freq), MAX_STEP_FREQ)
+    direction = 1 if vel_mps >= 0 else 0
+
+    # Set opposite spin directions so opposing motors pull the belt together
+    lgpio.gpio_write(chip, DIR_1, direction)
+
+    step_1.set_frequency(freq_hz)
+    
+
+
+# --- Main Non-Blocking Control Loop ---
+def main():
+  try:
+    with SMBus(1) as i2c_bus:
+      prev_theta = read_as5600_radians(i2c_bus)
+      x = 0.0  # Estimated cart position (m)
+      target_vel = 0.0  # Current cart velocity (m/s)
+      last_time = time.perf_counter()
+      print("starting")
+  
+  
+      while True:
+          now = time.perf_counter()
+          dt_actual = now - last_time
+  
+          # Run physics update on a strict fixed interval
+          if dt_actual >= DT:
+              last_time = now
+  
+              # 1. Read current system states
+              theta = read_as5600_radians(i2c_bus)
+              theta = theta + math.pi - 98.26 * math.pi / 180
+
+              theta_dot = (theta - prev_theta) / dt_actual
+              prev_theta = theta
+#              print(theta * 180 / math.pi)
+  
+              x += target_vel * dt_actual
+              x_dot = target_vel
+  
+              # 2. Safety cutoff if pendulum tips past recovery angle
+              if abs(theta) > FALL_LIMIT_RAD:
+                  target_vel = 0.0
+                  set_stepper_velocity(0.0)
+                  continue
+  
+              # 3. Compute target cart acceleration from all 4 states
+              target_accel = (
+                  (k1 * theta) + (k2 * theta_dot) + (k3 * x) + (k4 * x_dot)
+              )
+  
+              # 4. Integrate acceleration into continuous velocity and clamp
+              target_vel += target_accel * dt_actual
+              target_vel = max(-MAX_VEL_MPS, min(MAX_VEL_MPS, target_vel))
+              print(target_vel)
+              target_vel = target_vel / 100
+  
+              # 5. Immediately update step pulse frequency
+              
+              set_stepper_velocity(target_vel)
+              if(abs(x) > 0.2):
+                  set_stepper_velocity(0)
+  
+  except KeyboardInterrupt:
+      set_stepper_velocity(0.0)   
+    
+if __name__ == "__main__":
+    main()
