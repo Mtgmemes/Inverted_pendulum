@@ -1,64 +1,45 @@
-import math
-import time
-
-
 import glob
+import math
 import os
 import time
 import lgpio
-
 from smbus2 import SMBus
 
-# --- Control & Hardware Constants ---
-DT = 0.5  # Target loop period: 4 ms (250 Hz)
-STEPS_PER_METER = 8000.0  # Update to match your pulley circumference & microstepping
-MAX_VEL_MPS = 1  # Maximum safe cart velocity (m/s)
-FALL_LIMIT_RAD = 0.6  # ~35 degrees safety cutoff
+# --- Full-Step Constants (A4988 MS1/MS2/MS3 floating = 200 steps/rev) ---
+DT = 0.008  # 8 ms control loop (125 Hz)
+STEPS_PER_METER = 849.0  # 200 steps/rev / (pi * 0.075 m)
 
-# Feedback gains (tune k1 & k2 first, then gradually add k3 & k4)
-k1 = 25.0  # Pendulum angle gain (theta)
-k2 = 3.6  # Pendulum angular velocity gain (theta_dot)
-k3 = 0.0  # Cart position gain (x)
-k4 = 0.0  # Cart velocity gain (x_dot)
+MAX_VEL_MPS = 0.2  # Allow speed above resonance band (~380 Hz)
+ACCEL_LOW_SPEED = 3.20  # High launch punch to cross 100-200 Hz resonance quickly
+ACCEL_HIGH_SPEED = 0.80  # Taper acceleration at higher speeds to prevent stall
+MIN_STEP_FREQ = 35.0  # Pause pulses below 35 Hz (~0.04 m/s) for clean reversals
+MAX_STEP_FREQ = 1000  # Full-step ceiling (~1.17 m/s)
+FALL_LIMIT_RAD = 0.60  # ~35 degrees safety cutoff
+MAX_TRACK_X = 0.22  # Soft travel limit from center (+/- 22 cm)
 
-# Calibration offset recorded when rod is balanced upright (0 to 4095)
+INVERT_MOTOR_DIR = False
+
+# Slightly softer derivative gain (k2) to avoid full-step reversal chatter
+k1 = 32.0  # Pendulum angle gain (theta)
+k2 = 15.0  # Pendulum angular velocity gain (theta_dot)
+k3 = 3.0  # Cart position gain (x)
+k4 = 4.0  # Cart velocity gain (x_dot)
+
 ZERO_OFFSET = 2048
+ANGLE_OFFSET_RAD = math.pi - (98.26 * math.pi / 180.0)
+THETA_DOT_ALPHA = 0.20  # Stronger smoothing to prevent sensor-noise chatter
 
-
-# --- Hardware Interface Functions (Adapt to your board: Raspberry Pi / Pico / ESP32) ---
-def read_as5600_radians(bus, zero_offset=ZERO_OFFSET):
-    """Reads 12-bit angle from AS5600 (0x36) and returns signed radians around upright."""
-    # Read RAW_ANGLE registers 0x0C (high byte) and 0x0D (low byte)
-    data = bus.read_i2c_block_data(0x36, 0x0C, 2)
-    raw_angle = ((data[0] & 0x0F) << 8) | data[1]
-
-    # Wrap difference into [-2048, +2047] so 0/4095 rollover never causes a jump
-    counts = raw_angle - zero_offset
-    if counts > 2047:
-        counts -= 4096
-    elif counts < -2048:
-        counts += 4096
-
-    return counts * (2.0 * math.pi / 4096.0)
-
-
-# --- Pin & Drivetrain Configuration ---
-# Hardware PWM0 is on GPIO 18, Hardware PWM1 is on GPIO 19
+# --- GPIO & Hardware PWM Setup ---
 DIR_1 = 23
-
-STEPS_PER_METER = 6791.0  # Adjust to your pulley circumference & microstepping
-MAX_STEP_FREQ = 5000
-
-# Open GPIO chip and claim DIR pins
+#step pin on gpio 12 because it needs a pwm
 chip = lgpio.gpiochip_open(0)
 lgpio.gpio_claim_output(chip, DIR_1)
 
 
 class HardwarePWM:
-    """Controls Linux kernel sysfs hardware PWM with zero CPU jitter."""
+    """Glitch-free Linux sysfs hardware PWM controller."""
 
     def __init__(self, channel):
-        # Automatically locate pwmchip0 (Pi 3/4/Zero) or pwmchip2 (Pi 5)
         chips = sorted(glob.glob("/sys/class/pwm/pwmchip*"))
         if not chips:
             raise RuntimeError(
@@ -70,117 +51,172 @@ class HardwarePWM:
         if not os.path.exists(self.pwm_path):
             with open(f"{self.chip_path}/export", "w") as f:
                 f.write(str(channel))
-            time.sleep(0.05)  # Wait briefly for udev permissions
+            time.sleep(0.05)
 
+        self.fd_period = os.open(f"{self.pwm_path}/period", os.O_WRONLY)
+        self.fd_duty = os.open(f"{self.pwm_path}/duty_cycle", os.O_WRONLY)
+        self.fd_enable = os.open(f"{self.pwm_path}/enable", os.O_WRONLY)
+
+        os.pwrite(self.fd_enable, b"0", 0)
+        os.pwrite(self.fd_duty, b"0", 0)
         self.enabled = False
+        self.current_period_ns = 0
 
     def set_frequency(self, freq_hz):
         if freq_hz <= 0:
             if self.enabled:
-                with open(f"{self.pwm_path}/enable", "w") as f:
-                    f.write("0")
+                os.pwrite(self.fd_enable, b"0", 0)
+                os.pwrite(self.fd_duty, b"0", 0)
                 self.enabled = False
+                self.current_period_ns = 0
             return
 
         period_ns = int(1_000_000_000 // freq_hz)
-        duty_ns = period_ns // 2
+        if self.current_period_ns > 0 and abs(period_ns - self.current_period_ns) < (
+            self.current_period_ns // 100
+        ):
+            return
 
-        # Reset duty_cycle to 0 before updating period to prevent EINVAL errors
-        with open(f"{self.pwm_path}/duty_cycle", "w") as f:
-            f.write("0")
-        with open(f"{self.pwm_path}/period", "w") as f:
-            f.write(str(period_ns))
-        with open(f"{self.pwm_path}/duty_cycle", "w") as f:
-            f.write(str(duty_ns))
+        duty_ns = period_ns // 2
+        if period_ns < self.current_period_ns or self.current_period_ns == 0:
+            os.pwrite(self.fd_duty, str(duty_ns).encode(), 0)
+            os.pwrite(self.fd_period, str(period_ns).encode(), 0)
+        else:
+            os.pwrite(self.fd_period, str(period_ns).encode(), 0)
+            os.pwrite(self.fd_duty, str(duty_ns).encode(), 0)
+
+        self.current_period_ns = period_ns
 
         if not self.enabled:
-            with open(f"{self.pwm_path}/enable", "w") as f:
-                f.write("1")
+            os.pwrite(self.fd_enable, b"1", 0)
             self.enabled = True
 
+    def close(self):
+        self.set_frequency(0)
+        os.close(self.fd_period)
+        os.close(self.fd_duty)
+        os.close(self.fd_enable)
 
-# Channel 0 = GPIO 18 (STEP_1), Channel 1 = GPIO 19 (STEP_2)
+
 step_1 = HardwarePWM(0)
+current_vel = 0.0
 
 
-def set_stepper_velocity(vel_mps):
-    if vel_mps > 0.02:
-        vel_mps = 0.02
-    if vel_mps < -0.02:
-        vel_mps = 0.02
-        
-    """Sets DIR pins and updates hardware PWM step frequency without blocking."""
-    step_freq = abs(vel_mps) * STEPS_PER_METER
+def read_as5600_radians(bus, zero_offset=ZERO_OFFSET):
+    data = bus.read_i2c_block_data(0x36, 0x0C, 2)
+    raw_angle = ((data[0] & 0x0F) << 8) | data[1]
 
-    if step_freq < 5.0:
+    counts = raw_angle - zero_offset
+    if counts > 2047:
+        counts -= 4096
+    elif counts < -2048:
+        counts += 4096
+
+    theta = counts * (2.0 * math.pi / 4096.0) + ANGLE_OFFSET_RAD
+    return math.atan2(math.sin(theta), math.cos(theta))
+
+
+def set_stepper_velocity(target_vel_mps, dt):
+    """Applies torque-curved acceleration and clean zero-crossing stops for full-step mode."""
+    global current_vel
+
+    target_vel_mps = max(-MAX_VEL_MPS, min(MAX_VEL_MPS, target_vel_mps))
+    vel_diff = target_vel_mps - current_vel
+
+    speed_ratio = min(1.0, abs(current_vel) / MAX_VEL_MPS)
+    dynamic_accel = ACCEL_LOW_SPEED - (ACCEL_LOW_SPEED - ACCEL_HIGH_SPEED) * speed_ratio
+
+    is_braking = (current_vel > 0 and vel_diff < 0) or (
+        current_vel < 0 and vel_diff > 0
+    )
+    accel_limit = ACCEL_LOW_SPEED if is_braking else dynamic_accel
+
+    max_delta_v = accel_limit * dt
+    if abs(vel_diff) <= max_delta_v:
+        current_vel = target_vel_mps
+    else:
+        current_vel += max_delta_v if vel_diff > 0 else -max_delta_v
+
+    step_freq = abs(current_vel) * STEPS_PER_METER
+    if step_freq < MIN_STEP_FREQ:
         step_1.set_frequency(0)
         return
 
     freq_hz = min(int(step_freq), MAX_STEP_FREQ)
-    direction = 1 if vel_mps >= 0 else 0
+    direction = 1 if current_vel >= 0 else 0
+    if INVERT_MOTOR_DIR:
+        direction = 1 - direction
 
-    # Set opposite spin directions so opposing motors pull the belt together
+    # Write DIR while PWM is either off or settled, well ahead of next step edge
     lgpio.gpio_write(chip, DIR_1, direction)
-
     step_1.set_frequency(freq_hz)
-    
 
 
-# --- Main Non-Blocking Control Loop ---
 def main():
-  try:
-    with SMBus(1) as i2c_bus:
-      prev_theta = read_as5600_radians(i2c_bus)
-      x = 0.0  # Estimated cart position (m)
-      target_vel = 0.0  # Current cart velocity (m/s)
-      last_time = time.perf_counter()
-      print("starting")
-  
-  
-      while True:
-          now = time.perf_counter()
-          dt_actual = now - last_time
-  
-          # Run physics update on a strict fixed interval
-          if dt_actual >= DT:
-              last_time = now
-  
-              # 1. Read current system states
-              theta = read_as5600_radians(i2c_bus)
-              theta = theta + math.pi - 98.26 * math.pi / 180
+    global current_vel
+    try:
+        with SMBus(1) as i2c_bus:
+            prev_theta = read_as5600_radians(i2c_bus)
+            filtered_theta_dot = 0.0
+            x = 0.0
+            target_vel = 0.0
+            last_time = time.perf_counter()
+            print("Starting 125 Hz full-step balance loop...")
 
-              theta_dot = (theta - prev_theta) / dt_actual
-              prev_theta = theta
-#              print(theta * 180 / math.pi)
-  
-              x += target_vel * dt_actual
-              x_dot = target_vel
-  
-              # 2. Safety cutoff if pendulum tips past recovery angle
-              if abs(theta) > FALL_LIMIT_RAD:
-                  target_vel = 0.0
-                  set_stepper_velocity(0.0)
-                  continue
-  
-              # 3. Compute target cart acceleration from all 4 states
-              target_accel = (
-                  (k1 * theta) + (k2 * theta_dot) + (k3 * x) + (k4 * x_dot)
-              )
-  
-              # 4. Integrate acceleration into continuous velocity and clamp
-              target_vel += target_accel * dt_actual
-              target_vel = max(-MAX_VEL_MPS, min(MAX_VEL_MPS, target_vel))
-              print(target_vel)
-              target_vel = target_vel / 100
-  
-              # 5. Immediately update step pulse frequency
-              
-              set_stepper_velocity(target_vel)
-              if(abs(x) > 0.2):
-                  set_stepper_velocity(0)
-  
-  except KeyboardInterrupt:
-      set_stepper_velocity(0.0)   
-    
+            while True:
+                now = time.perf_counter()
+                dt_actual = now - last_time
+
+                if dt_actual >= DT:
+                    last_time = now
+
+                    theta = read_as5600_radians(i2c_bus) - 10 * math.pi / 180
+                    
+                    raw_theta_dot = (theta - prev_theta) / dt_actual
+                    prev_theta = theta
+                    filtered_theta_dot = (
+                        THETA_DOT_ALPHA * raw_theta_dot
+                        + (1.0 - THETA_DOT_ALPHA) * filtered_theta_dot
+                    )
+
+                    x += current_vel * dt_actual
+                    x_dot = current_vel
+
+                    if abs(theta) > FALL_LIMIT_RAD:
+                        target_vel = 0.0
+                        current_vel = 0.0
+                        step_1.set_frequency(0)
+                        continue
+
+                    target_accel = (
+                        (k1 * theta)
+                        + (k2 * filtered_theta_dot)
+                        + (k3 * x)
+                        + (k4 * x_dot)
+                    )
+
+                    target_vel += target_accel * dt_actual
+                    target_vel = max(
+                        current_vel - 0.15, min(current_vel + 0.15, target_vel)
+                    )
+                    target_vel = max(-MAX_VEL_MPS, min(MAX_VEL_MPS, target_vel))
+
+                    if (x > MAX_TRACK_X and target_vel > 0) or (
+                        x < -MAX_TRACK_X and target_vel < 0
+                    ):
+                        target_vel = 0.0
+                        print("too far")
+
+                    set_stepper_velocity(target_vel, dt_actual)
+                    
+                    print("angle: ",theta * 180 / math.pi, " target velocity: ", target_vel)
+
+    except KeyboardInterrupt:
+        print("\nStopping motors...")
+    finally:
+        step_1.close()
+        lgpio.gpiochip_close(chip)
+
+
 if __name__ == "__main__":
     main()
