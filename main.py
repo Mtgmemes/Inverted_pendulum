@@ -9,7 +9,7 @@ from smbus2 import SMBus
 DT = 0.008  # 8 ms control loop (125 Hz)
 STEPS_PER_METER = 849.0  # 200 steps/rev / (pi * 0.075 m)
 
-MAX_VEL_MPS = 0.2  # Allow speed above resonance band (~380 Hz)
+MAX_VEL_MPS = 0.6  # Allow speed above resonance band (~380 Hz)
 ACCEL_LOW_SPEED = 3.20  # High launch punch to cross 100-200 Hz resonance quickly
 ACCEL_HIGH_SPEED = 0.80  # Taper acceleration at higher speeds to prevent stall
 MIN_STEP_FREQ = 35.0  # Pause pulses below 35 Hz (~0.04 m/s) for clean reversals
@@ -20,18 +20,18 @@ MAX_TRACK_X = 0.22  # Soft travel limit from center (+/- 22 cm)
 INVERT_MOTOR_DIR = False
 
 # Slightly softer derivative gain (k2) to avoid full-step reversal chatter
-k1 = 32.0  # Pendulum angle gain (theta)
-k2 = 15.0  # Pendulum angular velocity gain (theta_dot)
-k3 = 3.0  # Cart position gain (x)
-k4 = 4.0  # Cart velocity gain (x_dot)
+k1 = 43.0  # Pendulum angle gain (theta)
+k2 = 8.0  # Pendulum angular velocity gain (theta_dot)
+k3 = 5.5  # Cart position gain (x)
+k4 = 6.8  # Cart velocity gain (x_dot)
 
 ZERO_OFFSET = 2048
-ANGLE_OFFSET_RAD = math.pi - (98.26 * math.pi / 180.0)
+ANGLE_OFFSET_RAD = math.pi - (83.96 * math.pi / 180.0)
 THETA_DOT_ALPHA = 0.20  # Stronger smoothing to prevent sensor-noise chatter
 
 # --- GPIO & Hardware PWM Setup ---
 DIR_1 = 23
-#step pin on gpio 12 because it needs a pwm
+#step on pin 12
 chip = lgpio.gpiochip_open(0)
 lgpio.gpio_claim_output(chip, DIR_1)
 
@@ -78,10 +78,17 @@ class HardwarePWM:
             return
 
         duty_ns = period_ns // 2
-        if period_ns < self.current_period_ns or self.current_period_ns == 0:
+
+        if self.current_period_ns == 0:
+            # Initial start: duty_cycle is currently 0, so period MUST be written first
+            os.pwrite(self.fd_period, str(period_ns).encode(), 0)
+            os.pwrite(self.fd_duty, str(duty_ns).encode(), 0)
+        elif period_ns < self.current_period_ns:
+            # Speeding up: shrink duty_cycle first so it stays <= the shorter new period
             os.pwrite(self.fd_duty, str(duty_ns).encode(), 0)
             os.pwrite(self.fd_period, str(period_ns).encode(), 0)
         else:
+            # Slowing down: expand period first so existing duty_cycle stays <= new period
             os.pwrite(self.fd_period, str(period_ns).encode(), 0)
             os.pwrite(self.fd_duty, str(duty_ns).encode(), 0)
 
@@ -102,19 +109,36 @@ step_1 = HardwarePWM(0)
 current_vel = 0.0
 
 
+last_valid_theta = 0.0
+i2c_error_count = 0
+MAX_I2C_ERRORS = 5  # 40 ms at 125 Hz before safety stop
+
+
 def read_as5600_radians(bus, zero_offset=ZERO_OFFSET):
-    data = bus.read_i2c_block_data(0x36, 0x0C, 2)
-    raw_angle = ((data[0] & 0x0F) << 8) | data[1]
+    """Reads AS5600 angle with glitch tolerance so transient motor EMI doesn't crash the loop."""
+    global last_valid_theta, i2c_error_count
+    try:
+        data = bus.read_i2c_block_data(0x36, 0x0C, 2)
+        raw_angle = ((data[0] & 0x0F) << 8) | data[1]
 
-    counts = raw_angle - zero_offset
-    if counts > 2047:
-        counts -= 4096
-    elif counts < -2048:
-        counts += 4096
+        counts = raw_angle - zero_offset
+        if counts > 2047:
+            counts -= 4096
+        elif counts < -2048:
+            counts += 4096
 
-    theta = counts * (2.0 * math.pi / 4096.0) + ANGLE_OFFSET_RAD
-    return math.atan2(math.sin(theta), math.cos(theta))
+        theta = counts * (2.0 * math.pi / 4096.0) + ANGLE_OFFSET_RAD
+        theta = math.atan2(math.sin(theta), math.cos(theta))
 
+        last_valid_theta = theta
+        i2c_error_count = 0
+        return theta
+
+    except OSError:
+        i2c_error_count += 1
+        if i2c_error_count >= MAX_I2C_ERRORS:
+            raise RuntimeError("AS5600 disconnected for 5 consecutive cycles - check I2C wiring.")
+        return last_valid_theta
 
 def set_stepper_velocity(target_vel_mps, dt):
     """Applies torque-curved acceleration and clean zero-crossing stops for full-step mode."""
